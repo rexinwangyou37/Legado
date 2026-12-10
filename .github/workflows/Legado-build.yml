@@ -1,0 +1,106 @@
+name: Build personal reader (unsigned)
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - name: Checkout exact upstream v0.1.21
+        uses: actions/checkout@v4
+        with:
+          repository: Aminark/legado-ios
+          ref: a1a6b13147c0e7761e6a39825e64d0334e578b19
+          path: source
+          persist-credentials: false
+      - name: Select Xcode
+        run: |
+          if [ -d /Applications/Xcode_26.1.app ]; then
+            sudo xcode-select -s /Applications/Xcode_26.1.app/Contents/Developer
+          fi
+          xcodebuild -version
+      - name: Apply source changes
+        shell: bash
+        run: |
+          python3 - source <<'PY_PATCH'
+          from pathlib import Path
+          import sys
+          root = Path(sys.argv[1] if len(sys.argv) > 1 else '.')
+          reader = root / 'App/Features/Reader/ReaderView.swift'
+          textview = root / 'App/Features/Reader/ReaderTextView.swift'
+          r = reader.read_text(encoding='utf-8')
+          t = textview.read_text(encoding='utf-8')
+          def one(s, old, new):
+              n = s.count(old)
+              if n != 1:
+                  raise SystemExit(f'Source mismatch ({n} occurrences): {old[:160]!r}; no source files written')
+              return s.replace(old, new, 1)
+          r = one(r, 'import UniformTypeIdentifiers', 'import UniformTypeIdentifiers\nimport CryptoKit\nimport ImageIO')
+          r = one(r, '    @State private var backgroundImage: UIImage?', '    @State private var backgroundImage: UIImage?\n    @State private var personalBackgroundHistory: [URL] = []\n    @State private var personalLayoutRevision = 0\n    @AppStorage("readerPersonalInkHex") private var personalInkHex = ""\n    @AppStorage("readerPersonalPaperHex") private var personalPaperHex = ""\n    @AppStorage("readerPersonalBackgroundID") private var personalBackgroundID = ""\n    @AppStorage("readerPersonalHistoryMigrated") private var personalHistoryMigrated = false')
+          r = one(r, '            if !Task.isCancelled, backgroundImage == nil { backgroundImage = storedImage }', '            if !Task.isCancelled, backgroundImage == nil {\n                backgroundImage = storedImage\n                personalRefreshGallery(migrating: storedImage)\n            }')
+          r = one(r, '                backgroundImage = try ReaderBackgroundStore.save(data)\n                useBackgroundImage = true', '                try personalImportBackground(data)')
+          r = one(r, '                    styleBackgroundCard\n', '                    styleBackgroundCard\n                    personalHistoryCard\n                    personalColorsCard\n                    personalRecoveryCard\n')
+          r = one(r, '                                useBackgroundImage = false\n                                palette.choose(preset.id)', '                                useBackgroundImage = false\n                                personalPaperHex = ""\n                                personalInkHex = ""\n                                palette.choose(preset.id)')
+          r = one(r, 'resolvedStyle.id == preset.id && activeBackgroundImage == nil', 'resolvedStyle.id == preset.id && activeBackgroundImage == nil && personalPaperHex.isEmpty')
+          r = one(r, '                    ReaderBackgroundStore.remove()\n                    backgroundImage = nil', '                    ReaderBackgroundStore.remove()\n                    personalBackgroundID = ""\n                    backgroundImage = nil')
+          if r.count('删除背景图片') != 2: raise SystemExit("Source mismatch: background delete labels")
+          r = r.replace('删除背景图片', '移除当前背景（保留历史）')
+          r = one(r, '        } else {\n            readerTextConfiguration\n        }', '        } else {\n            readerTextConfiguration.id(personalLayoutRevision)\n        }')
+          r = one(r, 'colorScheme: palette.linked ? nil : (resolvedStyle.id == "night" ? .dark : .light)', 'colorScheme: palette.linked && !personalOverridesChrome ? nil : (personalDarkChrome ? .dark : .light)')
+          r = one(r, '    private var isNightChrome: Bool {\n        resolvedStyle.id == "night"\n    }', '    private var isNightChrome: Bool {\n        personalDarkChrome\n    }')
+          r = one(r, '    private func toggleNightTheme() {\n        palette.choose', '    private func toggleNightTheme() {\n        personalPaperHex = ""\n        personalInkHex = ""\n        palette.choose')
+          # Route all existing foreground/paper color uses through the custom resolution.
+          assert r.count('resolvedStyle.foreground') >= 3
+          assert r.count('resolvedStyle.background') >= 3
+          r = r.replace('resolvedStyle.foreground', 'personalResolvedInk')
+          r = r.replace('resolvedStyle.background', 'personalResolvedPaper')
+          r = one(r, "    private var activeBackgroundImage: UIImage? {", '\n    private var personalResolvedInk: UIColor {\n        guard themeMode != "3" else { return resolvedStyle.foreground }\n        return PersonalReaderAppearance.color(personalInkHex) ?? resolvedStyle.foreground\n    }\n\n    private var personalResolvedPaper: UIColor {\n        guard themeMode != "3" else { return resolvedStyle.background }\n        return PersonalReaderAppearance.color(personalPaperHex) ?? resolvedStyle.background\n    }\n\n    private var personalDarkChrome: Bool {\n        if themeMode != "3" {\n            if activeBackgroundImage != nil, !personalInkHex.isEmpty {\n                return PersonalReaderAppearance.luminance(personalResolvedInk) > 0.55\n            }\n            if activeBackgroundImage == nil, !personalPaperHex.isEmpty {\n                return PersonalReaderAppearance.luminance(personalResolvedPaper) < 0.42\n            }\n        }\n        return resolvedStyle.id == "night"\n    }\n\n    private var personalOverridesChrome: Bool {\n        themeMode != "3" && ((activeBackgroundImage == nil && !personalPaperHex.isEmpty) ||\n            (activeBackgroundImage != nil && !personalInkHex.isEmpty))\n    }\n\n    private func personalRefreshGallery(migrating image: UIImage? = nil) {\n        if !personalHistoryMigrated {\n            if let image {\n                do {\n                    if let data = PersonalReaderAppearance.imageData(image) {\n                        let item = try PersonalReaderAppearance.archive(data)\n                        personalBackgroundID = item.lastPathComponent\n                        personalHistoryMigrated = true\n                    }\n                } catch { backgroundError = error.localizedDescription }\n            } else {\n                personalHistoryMigrated = true\n            }\n        }\n        personalBackgroundHistory = PersonalReaderAppearance.entries()\n    }\n\n    private func personalImportBackground(_ data: Data) throws {\n        // Use the app\'s existing validation, resizing and current-image storage.\n        let image = try ReaderBackgroundStore.save(data)\n        backgroundImage = image\n        useBackgroundImage = true\n        personalPaperHex = ""\n        personalBackgroundID = ""\n        let item = try PersonalReaderAppearance.archive(data)\n        personalBackgroundID = item.lastPathComponent\n        personalHistoryMigrated = true\n        personalBackgroundHistory = PersonalReaderAppearance.entries()\n    }\n\n    private func personalSelectBackground(_ item: URL) {\n        backgroundError = nil\n        do {\n            let data = try Data(contentsOf: item, options: .mappedIfSafe)\n            backgroundImage = try ReaderBackgroundStore.save(data)\n            personalBackgroundID = item.lastPathComponent\n            personalPaperHex = ""\n            useBackgroundImage = true\n        } catch { backgroundError = error.localizedDescription }\n    }\n\n    private func personalDeleteBackground(_ item: URL) {\n        do {\n            try FileManager.default.removeItem(at: item)\n            if personalBackgroundID == item.lastPathComponent {\n                personalBackgroundID = ""\n                ReaderBackgroundStore.remove()\n                backgroundImage = nil\n                useBackgroundImage = false\n            }\n            personalBackgroundHistory = PersonalReaderAppearance.entries()\n        } catch { backgroundError = error.localizedDescription }\n    }\n\n    private var personalHistoryCard: some View {\n        ReaderStyleCard(title: "历史背景", detail: "\\(personalBackgroundHistory.count) 张已保存", isEInk: isEInkChrome) {\n            if personalBackgroundHistory.isEmpty {\n                Text("选择背景图片后，将自动保存在这里。")\n                    .font(.footnote)\n                    .foregroundStyle(.secondary)\n                    .padding(.horizontal, 14).padding(.vertical, 10)\n            } else {\n                ScrollView(.horizontal, showsIndicators: false) {\n                    LazyHStack(spacing: 10) {\n                        ForEach(personalBackgroundHistory, id: \\.self) { item in\n                            personalHistoryTile(item)\n                        }\n                    }.padding(14)\n                }\n            }\n            Button {\n                backgroundError = nil\n                showsBackgroundPicker = true\n            } label: {\n                Label("从相册添加", systemImage: "photo.on.rectangle.angled")\n                    .frame(maxWidth: .infinity, alignment: .leading)\n                    .padding(.horizontal, 14).padding(.vertical, 10)\n            }\n        }\n        .disabled(themeMode == "3")\n    }\n\n    private func personalHistoryTile(_ item: URL) -> some View {\n        let selected = useBackgroundImage && personalBackgroundID == item.lastPathComponent\n        return Button { personalSelectBackground(item) } label: {\n            ZStack(alignment: .bottomTrailing) {\n                if let preview = PersonalReaderAppearance.thumbnail(item) {\n                    Image(uiImage: preview).resizable().scaledToFill()\n                        .frame(width: 76, height: 104).clipped()\n                } else {\n                    Color.secondary.opacity(0.15).frame(width: 76, height: 104)\n                }\n                if selected {\n                    Image(systemName: "checkmark.circle.fill")\n                        .foregroundStyle(Color.white, Color.black.opacity(0.8))\n                        .padding(5)\n                }\n            }\n            .clipShape(RoundedRectangle(cornerRadius: 9))\n            .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(selected ? Color.primary : Color.secondary.opacity(0.3), lineWidth: selected ? 2 : 0.5))\n        }\n        .buttonStyle(.plain)\n        .accessibilityLabel("历史背景")\n        .contextMenu {\n            Button(role: .destructive) { personalDeleteBackground(item) } label: {\n                Label("删除此背景", systemImage: "trash")\n            }\n        }\n    }\n\n    private var personalColorsCard: some View {\n        ReaderStyleCard(title: "自定义配色", detail: "自定义", isEInk: isEInkChrome) {\n            VStack(alignment: .leading, spacing: 12) {\n                ColorPicker("背景颜色", selection: Binding(\n                    get: { Color(uiColor: personalResolvedPaper) },\n                    set: { color in\n                        personalPaperHex = PersonalReaderAppearance.hex(color)\n                        useBackgroundImage = false\n                    }), supportsOpacity: false)\n                Divider()\n                ColorPicker("字体颜色", selection: Binding(\n                    get: { Color(uiColor: personalResolvedInk) },\n                    set: { personalInkHex = PersonalReaderAppearance.hex($0) }), supportsOpacity: false)\n                HStack {\n                    Button("深灰底 / 米白字") {\n                        personalPaperHex = "303030"\n                        personalInkHex = "EEE7D8"\n                        useBackgroundImage = false\n                    }\n                    Button("黑底 / 白字") {\n                        personalPaperHex = "000000"\n                        personalInkHex = "F0F0F0"\n                        useBackgroundImage = false\n                    }\n                }.buttonStyle(.bordered)\n                Button("恢复预设配色") {\n                    personalPaperHex = ""\n                    personalInkHex = ""\n                }\n                Text("背景图片与字体颜色可独立调整。")\n                    .font(.footnote).foregroundStyle(.secondary)\n            }.padding(14)\n        }\n        .disabled(themeMode == "3")\n    }\n\n    private var personalRecoveryCard: some View {\n        ReaderStyleCard(title: "重新排版（保留进度）", detail: "", isEInk: isEInkChrome) {\n            Button {\n                // Save the current text position before rebuilding the UIKit surface.\n                saveProgress(immediate: true)\n                readerJumpPosition = readerPosition\n                personalLayoutRevision &+= 1\n                activeSheet = nil\n            } label: {\n                Label("重新排版（保留进度）", systemImage: "arrow.clockwise")\n                    .frame(maxWidth: .infinity, alignment: .leading)\n                    .padding(14)\n            }\n            .disabled(pageAnimation == 3 || model.hasImageContent || waitingForChapter || isAutoReading || speech.isSpeaking || speech.isPaused)\n        }\n    }\n' + "\n    private var activeBackgroundImage: UIImage? {")
+          r += '\n\n// Persistent user backgrounds are data, not disposable download cache.\nprivate enum PersonalReaderAppearance {\n    private static let maxBytes = 32 * 1024 * 1024\n    private static func folder() throws -> URL {\n        let fm = FileManager.default\n        let base = try fm.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)\n        let url = base.appendingPathComponent("PersonalReaderBackgrounds", isDirectory: true)\n        try fm.createDirectory(at: url, withIntermediateDirectories: true)\n        return url\n    }\n    static func entries() -> [URL] {\n        guard let dir = try? folder(),\n              let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey], options: [.skipsHiddenFiles]) else { return [] }\n        return files.filter { $0.pathExtension == "image" }.sorted {\n            let a = (try? $0.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast\n            let b = (try? $1.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast\n            if a == b { return $0.lastPathComponent < $1.lastPathComponent }\n            return a > b\n        }\n    }\n    static func imageData(_ image: UIImage) -> Data? {\n        if let data = image.pngData(), data.count <= maxBytes { return data }\n        return image.jpegData(compressionQuality: 0.9)\n    }\n    static func archive(_ data: Data) throws -> URL {\n        guard !data.isEmpty, data.count <= maxBytes,\n              CGImageSourceCreateWithData(data as CFData, nil) != nil else {\n            throw NSError(domain: "PersonalReaderAppearance", code: 1, userInfo: [NSLocalizedDescriptionKey: "图片不可用或超过 32 MiB。"])\n        }\n        let id = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()\n        let file = try folder().appendingPathComponent(id + ".image")\n        if !FileManager.default.fileExists(atPath: file.path) { try data.write(to: file, options: .atomic) }\n        try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: file.path)\n        return file\n    }\n    static func thumbnail(_ file: URL) -> UIImage? {\n        guard let source = CGImageSourceCreateWithURL(file as CFURL, nil),\n              let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, [\n                kCGImageSourceCreateThumbnailFromImageAlways: true,\n                kCGImageSourceCreateThumbnailWithTransform: true,\n                kCGImageSourceThumbnailMaxPixelSize: 240\n              ] as CFDictionary) else { return nil }\n        return UIImage(cgImage: cg)\n    }\n    static func color(_ hex: String) -> UIColor? {\n        guard hex.count == 6, let value = UInt32(hex, radix: 16) else { return nil }\n        return UIColor(red: CGFloat((value >> 16) & 255) / 255,\n                       green: CGFloat((value >> 8) & 255) / 255,\n                       blue: CGFloat(value & 255) / 255, alpha: 1)\n    }\n    static func hex(_ color: Color) -> String {\n        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0\n        guard UIColor(color).getRed(&r, green: &g, blue: &b, alpha: &a) else { return "" }\n        func byte(_ x: CGFloat) -> Int { Int((max(0, min(1, x)) * 255).rounded()) }\n        return String(format: "%02X%02X%02X", byte(r), byte(g), byte(b))\n    }\n    static func luminance(_ color: UIColor) -> CGFloat {\n        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0\n        guard color.getRed(&r, green: &g, blue: &b, alpha: &a) else { return 0.5 }\n        return 0.2126 * r + 0.7152 * g + 0.0722 * b\n    }\n}\n'
+          t = one(t, '            coordinator.restoreLayoutAnchor(in: view)', '            coordinator.personalInvalidatePagination()\n            coordinator.restoreLayoutAnchor(in: view)')
+          t = one(t, '        private func pages(in view: UITextView) -> [ReaderTextPage] {', '        func personalInvalidatePagination() {\n            paginationKey = ""\n            cachedPages.removeAll(keepingCapacity: true)\n        }\n        private func pages(in view: UITextView) -> [ReaderTextPage] {')
+          t = one(t, '            let pages = pages(in: view)\n            guard !pages.isEmpty else { return }\n            let page = pages[pageIndex(in: view, pages: pages)]', '            let pages = pages(in: view)\n            guard !pages.isEmpty else {\n                view.layer.mask = nil\n                return\n            }\n            let page = pages[pageIndex(in: view, pages: pages)]')
+          t = one(t, '            pageMask.path = UIBezierPath(rect: rect).cgPath', '            // Keep the layer frame in the scrolled bounds coordinate space.\n            pageMask.frame = view.bounds\n            pageMask.fillColor = UIColor.black.cgColor\n            pageMask.path = UIBezierPath(rect: rect.offsetBy(dx: -view.bounds.minX, dy: -view.bounds.minY)).cgPath')
+          reader.write_text(r, encoding='utf-8')
+          textview.write_text(t, encoding='utf-8')
+          print('Applied personal appearance and experimental pagination recovery patch.')
+          PY_PATCH
+          git -C source diff --check
+      - name: Compile unsigned iPhoneOS app
+        working-directory: source
+        shell: bash
+        run: |
+          set -o pipefail
+          xcodebuild -project Legado.xcodeproj -scheme Legado -configuration Release \
+            -destination 'generic/platform=iOS' -derivedDataPath "$RUNNER_TEMP/ReaderBuild" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CURRENT_PROJECT_VERSION=3601 build \
+            2>&1 | tee "$RUNNER_TEMP/reader-build.log"
+      - name: Package IPA and corresponding source diff
+        shell: bash
+        run: |
+          set -euo pipefail
+          app="$RUNNER_TEMP/ReaderBuild/Build/Products/Release-iphoneos/Legado.app"
+          test -f "$app/Legado"
+          mkdir -p "$RUNNER_TEMP/ReaderPackage/Payload" output
+          cp -R "$app" "$RUNNER_TEMP/ReaderPackage/Payload/"
+          rm -rf "$RUNNER_TEMP/ReaderPackage/Payload/Legado.app/_CodeSignature"
+          rm -f "$RUNNER_TEMP/ReaderPackage/Payload/Legado.app/embedded.mobileprovision"
+          (cd "$RUNNER_TEMP/ReaderPackage" && zip -qr "$GITHUB_WORKSPACE/output/Legado.ipa" Payload)
+          unzip -tq output/Legado.ipa
+          git -C source diff > output/source-changes.patch
+          cp source/LICENSE output/LICENSE
+          shasum -a 256 output/Legado.ipa > output/SHA256SUMS
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: Legado
+          path: output/
+          if-no-files-found: error
+      - name: Upload build log if compilation fails
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: ${{ runner.temp }}/reader-build.log
+          if-no-files-found: ignore
