@@ -6,7 +6,7 @@ permissions:
 jobs:
   build:
     runs-on: macos-26
-    timeout-minutes: 45
+    timeout-minutes: 90
     steps:
       - name: Checkout exact upstream v0.1.21
         uses: actions/checkout@v4
@@ -15,12 +15,18 @@ jobs:
           ref: a1a6b13147c0e7761e6a39825e64d0334e578b19
           path: source
           persist-credentials: false
-      - name: Select Xcode
+      - name: Select runner default Xcode
+        shell: bash
         run: |
-          if [ -d /Applications/Xcode_26.1.app ]; then
-            sudo xcode-select -s /Applications/Xcode_26.1.app/Contents/Developer
+          set -euo pipefail
+          if [ -d /Applications/Xcode.app/Contents/Developer ]; then
+            sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
           fi
+          xcode-select -p
           xcodebuild -version
+          sudo xcodebuild -runFirstLaunch
+          xcodebuild -showsdks
+          xcrun --sdk iphoneos --show-sdk-path
       - name: Apply source changes
         shell: bash
         run: |
@@ -67,13 +73,41 @@ jobs:
           print('Applied personal appearance and experimental pagination recovery patch.')
           PY_PATCH
           git -C source diff --check
+      - name: Check iOS destination and install missing platform if needed
+        working-directory: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/reader-platform.log"
+          check_destination() {
+            xcodebuild -project Legado.xcodeproj -scheme Legado -configuration Release \
+              -derivedDataPath "$RUNNER_TEMP/ReaderBuild" \
+              CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+              -showdestinations 2>&1 | tee "$log"
+          }
+          has_device() {
+            grep -E 'platform:iOS[ ,}]' "$log" | grep 'name:Any iOS Device' | grep -v 'error:' >/dev/null
+          }
+          if check_destination && has_device; then
+            echo "iPhoneOS destination is ready."
+          else
+            if ! grep -Ei 'iOS.*(not installed|download and install the platform)|Any iOS Device.*error:' "$log"; then
+              echo "Destination discovery failed for a reason other than a missing iOS platform."
+              exit 1
+            fi
+            echo "Installing the iOS platform for the selected Xcode."
+            xcodebuild -downloadPlatform iOS 2>&1 | tee "$RUNNER_TEMP/reader-platform-install.log"
+            sudo xcodebuild -runFirstLaunch
+            check_destination
+            has_device || { echo "No eligible iPhoneOS destination after platform installation."; exit 1; }
+          fi
       - name: Compile unsigned iPhoneOS app
         working-directory: source
         shell: bash
         run: |
           set -o pipefail
           xcodebuild -project Legado.xcodeproj -scheme Legado -configuration Release \
-            -destination 'generic/platform=iOS' -derivedDataPath "$RUNNER_TEMP/ReaderBuild" \
+            -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath "$RUNNER_TEMP/ReaderBuild" \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CURRENT_PROJECT_VERSION=3601 build \
             2>&1 | tee "$RUNNER_TEMP/reader-build.log"
       - name: Package IPA and corresponding source diff
@@ -102,5 +136,8 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: build-log
-          path: ${{ runner.temp }}/reader-build.log
+          path: |
+            ${{ runner.temp }}/reader-build.log
+            ${{ runner.temp }}/reader-platform.log
+            ${{ runner.temp }}/reader-platform-install.log
           if-no-files-found: ignore
